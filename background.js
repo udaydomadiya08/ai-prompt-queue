@@ -470,14 +470,55 @@ async function handlePromptCompleted(queueId, itemId, success = true, errorMsg =
   });
 
   if (shouldAdvance) {
-    setTimeout(() => {
-      dispatchNextForQueue(queueId);
-    }, 1000);
+    await new Promise((r) => setTimeout(r, 800));
+    await dispatchNextForQueue(queueId);
   }
 }
 
-// Alarm listener for scheduled prompts
+const WATCHDOG_ALARM = 'uapq::watchdog';
+
+async function ensureWatchdogAlarm() {
+  const existing = await chrome.alarms.get(WATCHDOG_ALARM);
+  if (!existing) {
+    await chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 1 });
+  }
+}
+
+async function runWatchdog() {
+  const state = await loadState();
+  for (const queue of state.queues) {
+    if (!queue.isRunning || !queue.activeItemId) continue;
+
+    const tab = await resolveTargetTab(state, queue);
+    if (!tab || !tab.id) continue;
+
+    try {
+      const status = await chrome.tabs.sendMessage(tab.id, { type: 'GET_WATCH_STATUS' });
+      const settleMs = Math.max(1500, (queue.settleDelaySec || 3) * 1000);
+      const shouldForceComplete =
+        !status ||
+        !status.watching ||
+        (!status.generating && status.quietMs >= settleMs);
+
+      if (shouldForceComplete) {
+        await handlePromptCompleted(queue.id, queue.activeItemId, true);
+      }
+    } catch {
+      // Tab might have reloaded or navigated; if item has been running > 30s without content script, recover
+      const item = queue.items.find((i) => i.id === queue.activeItemId);
+      if (item && item.startedAt && Date.now() - item.startedAt > 30000) {
+        await handlePromptCompleted(queue.id, queue.activeItemId, true);
+      }
+    }
+  }
+}
+
+// Alarm listener for scheduled prompts & stuck-queue watchdog
 chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === WATCHDOG_ALARM) {
+    await runWatchdog();
+    return;
+  }
   if (!alarm.name.startsWith('prompt::')) return;
   const [, queueId, itemId] = alarm.name.split('::');
   if (!queueId || !itemId) return;
@@ -760,6 +801,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         case 'START_QUEUE': {
+          await ensureWatchdogAlarm();
           await withStateLock(async () => {
             const state = await loadState();
             const queue = findQueue(state, msg.queueId);
@@ -822,6 +864,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 chrome.runtime.onInstalled.addListener(async () => {
   const state = await loadState();
   await syncAllAlarms(state);
+  await ensureWatchdogAlarm();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
@@ -839,4 +882,5 @@ chrome.runtime.onStartup.addListener(async () => {
   }
   if (changed) await saveState(state);
   else await syncAllAlarms(state);
+  await ensureWatchdogAlarm();
 });

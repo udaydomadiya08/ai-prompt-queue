@@ -221,7 +221,6 @@
     'button[data-testid="stop-button"]',
     'button[data-test-id="stop-button"]',
     'button[aria-label*="Stop" i]',
-    'button[aria-label*="Cancel" i]',
     'button[title*="Stop" i]',
     '[role="button"][aria-label*="Stop" i]'
   ];
@@ -279,6 +278,7 @@
         continue;
       }
       for (const el of matches) {
+        if (el.closest && el.closest('#uapq-status-pill')) continue;
         if (isVisible(el) && (!requireEnabled || isEnabled(el))) {
           return el;
         }
@@ -303,8 +303,8 @@
 
   function isAiGenerating() {
     const adapter = getAdapter();
-    if (findFirstVisible(adapter.stopSelectors, false)) return true;
-    if (findFirstVisible(GENERIC_STOP_SELECTORS, false)) return true;
+    if (findFirstVisible(adapter.stopSelectors, true)) return true;
+    if (findFirstVisible(GENERIC_STOP_SELECTORS, true)) return true;
     if (findFirstVisible(adapter.busySelectors, false)) return true;
     if (findFirstVisible(GENERIC_BUSY_SELECTORS, false)) return true;
     return false;
@@ -408,7 +408,20 @@
     if (!activeWatch) return;
     if (activeWatch.observer) activeWatch.observer.disconnect();
     if (activeWatch.interval) clearInterval(activeWatch.interval);
+    if (activeWatch.onVisibility) {
+      document.removeEventListener('visibilitychange', activeWatch.onVisibility);
+    }
     activeWatch = null;
+  }
+
+  async function waitForSendButton(timeoutMs = 800) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const btn = findSendButton();
+      if (btn) return btn;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return null;
   }
 
   async function executeAndWatch({ queueId, itemId, text, settleDelayMs = 3000 }) {
@@ -426,14 +439,25 @@
     const beforeSnap = getResponseSnapshot();
     await setInputText(inputEl, text);
 
-    // Give the web app a short moment to enable its Send button
-    await new Promise((r) => setTimeout(r, 250));
+    // Wait up to 800ms for the web app to enable its Send button
+    await waitForSendButton(800);
     triggerSend(inputEl);
 
     const startTime = Date.now();
     let sawGenerationStart = false;
-    let lastActivityTime = Date.now();
+    let lastTextGrowthTime = Date.now();
+    let lastGenActiveTime = Date.now();
     let prevSnap = beforeSnap;
+
+    const completeNow = () => {
+      stopActiveWatch();
+      chrome.runtime.sendMessage({
+        type: 'PROMPT_COMPLETED',
+        queueId,
+        itemId,
+        success: true
+      }).catch(() => {});
+    };
 
     const observer = new MutationObserver(() => {
       const snap = getResponseSnapshot();
@@ -444,7 +468,7 @@
       ) {
         prevSnap = snap;
         sawGenerationStart = true;
-        lastActivityTime = Date.now();
+        lastTextGrowthTime = Date.now();
       }
     });
 
@@ -454,15 +478,19 @@
       characterData: true
     });
 
-    const interval = setInterval(() => {
+    const checkCompletion = () => {
       const now = Date.now();
       const generating = isAiGenerating();
       const snap = getResponseSnapshot();
 
-      if (generating) {
+      if (
+        snap.count !== prevSnap.count ||
+        snap.lastLen !== prevSnap.lastLen ||
+        snap.tail !== prevSnap.tail
+      ) {
+        prevSnap = snap;
         sawGenerationStart = true;
-        lastActivityTime = now;
-        return;
+        lastTextGrowthTime = now;
       }
 
       if (
@@ -473,21 +501,50 @@
         sawGenerationStart = true;
       }
 
+      if (generating) {
+        sawGenerationStart = true;
+        lastGenActiveTime = now;
+
+        // Hard-press fallback: if response text hasn't grown for 12s+ and input is ready,
+        // don't let a stale stop/busy indicator freeze the queue forever.
+        const textQuietFor = now - lastTextGrowthTime;
+        const hardTimeout = Math.max(settleDelayMs * 3, 12000);
+        if (textQuietFor >= hardTimeout && findPromptInput()) {
+          completeNow();
+        }
+        return;
+      }
+
       const elapsed = now - startTime;
-      const quietFor = now - lastActivityTime;
+      const quietFor = now - Math.max(lastTextGrowthTime, lastGenActiveTime);
 
       if ((sawGenerationStart && quietFor >= settleDelayMs) || (!sawGenerationStart && elapsed >= 15000)) {
-        stopActiveWatch();
-        chrome.runtime.sendMessage({
-          type: 'PROMPT_COMPLETED',
-          queueId,
-          itemId,
-          success: true
-        }).catch(() => {});
+        completeNow();
       }
-    }, 500);
+    };
 
-    activeWatch = { queueId, itemId, observer, interval };
+    const interval = setInterval(checkCompletion, 500);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setTimeout(checkCompletion, 250);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    activeWatch = {
+      queueId,
+      itemId,
+      observer,
+      interval,
+      onVisibility,
+      getStatus: () => ({
+        watching: true,
+        queueId,
+        itemId,
+        generating: isAiGenerating(),
+        quietMs: Date.now() - Math.max(lastTextGrowthTime, lastGenActiveTime)
+      })
+    };
     return { ok: true };
   }
 
@@ -584,6 +641,14 @@
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === 'PING') {
       sendResponse({ ok: true, adapter: getAdapter().name });
+      return;
+    }
+    if (msg.type === 'GET_WATCH_STATUS') {
+      if (activeWatch && activeWatch.getStatus) {
+        sendResponse({ ok: true, ...activeWatch.getStatus() });
+      } else {
+        sendResponse({ ok: true, watching: false, generating: isAiGenerating() });
+      }
       return;
     }
     if (msg.type === 'EXECUTE_PROMPT') {
